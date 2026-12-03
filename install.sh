@@ -507,16 +507,50 @@ prepare_fbi_access() {
   sudo systemctl restart greengrass
 }
 
+node_version_supported() {
+  [[ $1 =~ ^([0-9]+)\.([0-9]+)\. ]] || return 1
+  (( BASH_REMATCH[1] > 24 || (BASH_REMATCH[1] == 24 && BASH_REMATCH[2] >= 8) ))
+}
+
+system_node() { /usr/bin/node "$@"; }
+
+ensure_system_node() (
+  umask 022
+  if [[ ! -x /usr/bin/node ]] || ! node_version_supported "$(/usr/bin/node -p 'process.versions.node')"; then
+    curl -fSL https://deb.nodesource.com/setup_24.x -o "$work/node-setup.sh"
+    sudo bash "$work/node-setup.sh"
+    sudo apt-get install -y nodejs
+  fi
+  node_version_supported "$(sudo -u nobody /usr/bin/node -p 'process.versions.node')" ||
+    die 'The system Node.js runtime must be version 24.8 or newer and executable by the agent.'
+)
+
 validate_hub_credentials() {
-  node <<'JS'
-const { createPrivateKey } = require('node:crypto');
+  "${1:-node}" - "${2:-}" <<'JS'
+const { createPrivateKey, createPublicKey, createHash } = require('node:crypto');
 try {
   const url = new URL(process.env.HUB_BASE_URL);
   if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash ||
       !url.pathname.endsWith('/api')) throw Error();
   if (!/^[A-Za-z0-9_-]+$/.test(process.env.ONSITE_AGENT_CLIENT_ID || '')) throw Error();
   const key = createPrivateKey({key: Buffer.from(process.env.ONSITE_AGENT_PRIVATE_KEY || '', 'base64'), format: 'der', type: 'pkcs8'});
-  if (key.asymmetricKeyType !== 'ed25519') throw Error();
+  if (!['ed25519', 'ml-dsa-44', 'ml-dsa-87'].includes(key.asymmetricKeyType)) throw Error();
+  if (key.asymmetricKeyType !== 'ed25519') {
+    const [nodeMajor, nodeMinor] = process.versions.node.split('.').map(Number);
+    if (nodeMajor < 24 || (nodeMajor === 24 && nodeMinor < 8)) {
+      console.error('ML-DSA keys require Node.js 24.8 or newer.');
+      process.exit(1);
+    }
+    const [major, minor] = process.env.COMPONENT_VERSION.split('.').map(Number);
+    if (major === 0 && minor < 4) {
+      console.error('ML-DSA keys require onsite agent component 0.4.0 or newer.');
+      process.exit(1);
+    }
+  }
+  if (process.argv[2] === '--fingerprint') {
+    const der = createPublicKey(key).export({format: 'der', type: 'spki'});
+    console.log('Match this public key fingerprint in Hub: ' + createHash('sha256').update(der).digest('hex').slice(0, 16));
+  }
 } catch {
   console.error('Use an HTTPS Hub URL ending in /api, a client ID and the single-line private key from Hub.');
   process.exit(1);
@@ -568,6 +602,87 @@ wait_for_deployment() {
   done
   die "Deployment $DEPLOYMENT_ID is still pending. Check Greengrass in AWS and /greengrass/v2/logs/greengrass.log."
 }
+
+latest_device_deployment() {
+  aws greengrassv2 list-deployments --target-arn "$THING_ARN" --history-filter LATEST_ONLY --output json |
+    jq -er --arg target "$THING_ARN" '[.deployments[] | select(.targetArn == $target and (.parentTargetArn | not))] | if length == 1 then .[0].deploymentId else empty end'
+}
+
+key_update_json() {
+  jq -ce '
+    {targetArn, deploymentName, components, deploymentPolicies, iotJobConfiguration, tags}
+    | with_entries(select(.value != null))
+    | .components["com.spokehub.OnsiteAgent"].configurationUpdate.merge |=
+      (fromjson
+       | if (.OnsiteAgentCheckpointSecret // "") == "" then
+           if (.OnsiteAgentPrivateKey | type == "string" and length > 0) then
+             .OnsiteAgentCheckpointSecret = .OnsiteAgentPrivateKey
+           else error("missing checkpoint secret") end
+         else . end
+       | .OnsiteAgentPrivateKey = env.ONSITE_AGENT_PRIVATE_KEY | tojson)
+  ' "$1"
+}
+
+update_client_key() (
+  set +x
+  umask 077
+  work=$(mktemp -d)
+  trap 'rm -rf -- "$work"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  ENV_FILE="$HOME/.config/spoke-onsite/setup.env"
+  local prior current_status
+  THING_NAME=$(_existing THING_NAME || true)
+  if [[ -z "$THING_NAME" ]]; then ask THING_NAME 'Existing AWS IoT thing name:'; fi
+  valid_name "$THING_NAME" || die 'Invalid AWS IoT thing name.'
+  export AWS_REGION=ap-southeast-2 AWS_DEFAULT_REGION=ap-southeast-2 AWS_PAGER='' AWS_CLI_AUTO_PROMPT=off
+  export AWS_PROFILE="${AWS_PROFILE:-spoke-onsite-setup}"
+  if ! aws sts get-caller-identity >/dev/null 2>&1; then
+    aws sso login --profile "$AWS_PROFILE" --use-device-code --no-browser
+  fi
+  THING_ARN=$(aws iot describe-thing --thing-name "$THING_NAME" --query thingArn --output text)
+  prior=$(latest_device_deployment) || die 'Could not find the current device-specific deployment.'
+  aws greengrassv2 get-deployment --deployment-id "$prior" --output json >"$work/current.json"
+  current_status=$(aws greengrassv2 list-effective-deployments --core-device-thing-name "$THING_NAME" --output json |
+    jq -er --arg id "$prior" '[.effectiveDeployments[] | select(.deploymentId == $id)][0].coreDeviceExecutionStatus // "UNKNOWN"')
+  [[ "$current_status" == SUCCEEDED || "$current_status" == COMPLETED ]] ||
+    die 'The latest device deployment must be successfully installed before rotating its key.'
+  jq -e --arg target "$THING_ARN" '.targetArn == $target and (.parentTargetArn | not)' "$work/current.json" >/dev/null ||
+    die 'Unexpected deployment target.'
+  COMPONENT_VERSION=$(jq -er '.components["com.spokehub.OnsiteAgent"].componentVersion' "$work/current.json")
+  [[ "$COMPONENT_VERSION" =~ ^([0-9]+)\.([0-9]+)\.[0-9]+$ ]] &&
+    (( BASH_REMATCH[1] > 0 || BASH_REMATCH[2] >= 4 )) ||
+    die 'Upgrade the deployed onsite agent to 0.4.0 or newer first so it can preserve encrypted checkpoints during rotation.'
+  jq -ce '.components["com.spokehub.OnsiteAgent"].configurationUpdate.merge | fromjson' "$work/current.json" >"$work/config.json" 2>/dev/null ||
+    die 'Could not read the onsite agent configuration from the device deployment.'
+  HUB_BASE_URL=$(jq -er '.HubBaseUrl | strings | select(length > 0)' "$work/config.json")
+  ONSITE_AGENT_CLIENT_ID=$(jq -er '.OnsiteAgentClientId | strings | select(length > 0)' "$work/config.json")
+  say "Device: $THING_ARN"
+  say "Hub: $HUB_BASE_URL — client: $ONSITE_AGENT_CLIENT_ID — agent: $COMPONENT_VERSION"
+  step 'In Hub Access Keys, rotate this client with a grace period and copy its new private key.'
+  ask_secret ONSITE_AGENT_PRIVATE_KEY 'New private key (hidden):'
+  export HUB_BASE_URL ONSITE_AGENT_CLIENT_ID COMPONENT_VERSION ONSITE_AGENT_PRIVATE_KEY
+  if ! validate_hub_credentials system_node --fingerprint; then
+    node_version_supported "$(system_node -p 'process.versions.node' 2>/dev/null)" && die 'Invalid replacement credential.'
+    confirm 'ML-DSA requires Node.js 24.8+. Install Node.js 24 LTS and retry validation?' || return 0
+    # Avoid passing the credential to package installation subprocesses.
+    export -n ONSITE_AGENT_PRIVATE_KEY
+    ensure_system_node
+    export ONSITE_AGENT_PRIVATE_KEY
+    validate_hub_credentials system_node --fingerprint || die 'Invalid replacement credential.'
+  fi
+  key_update_json "$work/current.json" >"$work/next.json" 2>/dev/null ||
+    die 'Cannot preserve the checkpoint secret from this deployment.'
+  unset ONSITE_AGENT_PRIVATE_KEY
+  confirm "Apply the replacement key to $THING_NAME?" || return 0
+  [[ $(latest_device_deployment) == "$prior" ]] || die 'The device deployment changed. Rerun to use its current configuration.'
+  DEPLOYMENT_ID=$(aws greengrassv2 create-deployment --cli-input-json "file://$work/next.json" --query deploymentId --output text 2>/dev/null) ||
+    die 'AWS did not confirm deployment creation. Check the device deployment status before retrying.'
+  [[ -n "$DEPLOYMENT_ID" && "$DEPLOYMENT_ID" != None ]] || die 'AWS returned no deployment ID.'
+  say "Created deployment $DEPLOYMENT_ID."
+  wait_for_deployment
+  say 'Deployment completed. Check the new key’s last use in Hub Access Keys before retiring the previous key.'
+)
 
 install_aws_cli() (
   # Unpacking and installing software must not inherit a private-file umask.
@@ -621,7 +736,12 @@ setup_tailscale() {
 }
 
 main() {
-  [[ "${1:-}" != --help ]] || { echo 'Usage: bash install.sh [--fbi-share-only | --eth-mac | --tailscale-only | --host-map IP HOSTNAME | --route-add NETWORK MASK GATEWAY INTERFACE] — deploy a new Pi, add Samba/route, show the eth0 MAC, set up Tailscale with tag:restricted, map a hostname locally, or add a persistent route'; return; }
+  [[ "${1:-}" != --help ]] || { echo 'Usage: bash install.sh [--update-client-key | --fbi-share-only | --eth-mac | --tailscale-only | --host-map IP HOSTNAME | --route-add NETWORK MASK GATEWAY INTERFACE] — deploy a new Pi, add Samba/route, show the eth0 MAC, set up Tailscale with tag:restricted, map a hostname locally, or add a persistent route'; return; }
+  if [[ "${1:-}" == --update-client-key ]]; then
+    [[ $# -eq 1 ]] || die 'Run --update-client-key without arguments. Paste the private key at the hidden prompt.'
+    update_client_key </dev/tty
+    return
+  fi
   if [[ "${1:-}" == --route-add ]]; then
     [[ $# -eq 5 ]] || die 'Use --route-add NETWORK MASK GATEWAY INTERFACE (for example --route-add 10.128.26.0 255.255.255.0 192.168.0.254 eth0).'
     setup_route "$2" "$3" "$4" "$5"
@@ -682,16 +802,11 @@ main() {
   ask THING_NAME 'Unique device name (for example spoke-venue-pi-01):'
   valid_name "$THING_NAME" || die 'Device name must be 1–128 letters, digits, underscores or hyphens.'
   write_env THING_NAME "$THING_NAME"
-  say 'This installs Java, Node.js 22 and AWS CLI, then provisions and deploys the onsite agent.'
+  say 'This installs Java, Node.js 24.8+ and AWS CLI, then provisions and deploys the onsite agent.'
   confirm 'Install prerequisites on this Pi?' || return 0
   sudo apt-get update
   sudo apt-get install -y ca-certificates default-jre-headless unzip curl jq python3
-  if [[ ! -x /usr/bin/node ]] || ! /usr/bin/node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 22 ? 0 : 1)'; then
-    curl -fSL https://deb.nodesource.com/setup_22.x -o "$work/node-setup.sh"
-    sudo bash "$work/node-setup.sh"
-    sudo apt-get install -y nodejs
-  fi
-  sudo -u nobody /usr/bin/node -e 'if (Number(process.versions.node.split(".")[0]) < 22) process.exit(1)'
+  ensure_system_node
   export PATH="/usr/local/bin:$PATH"
   hash -r
   # Recover installs made by the original wizard under umask 077.
@@ -767,7 +882,7 @@ main() {
   ask ONSITE_AGENT_CLIENT_ID 'Client ID:'
   ask_secret ONSITE_AGENT_PRIVATE_KEY 'Private key (hidden):'
   export HUB_BASE_URL ONSITE_AGENT_CLIENT_ID ONSITE_AGENT_PRIVATE_KEY
-  validate_hub_credentials || die 'Invalid Hub credentials or URL.'
+  validate_hub_credentials /usr/bin/node || die 'Invalid Hub credentials or URL.'
   write_env HUB_BASE_URL "$HUB_BASE_URL"
   write_env ONSITE_AGENT_CLIENT_ID "$ONSITE_AGENT_CLIENT_ID"
   (umask 077; deployment_json >"$work/deployment.json")

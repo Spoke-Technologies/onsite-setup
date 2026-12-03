@@ -8,9 +8,13 @@ curl -fsSL https://raw.githubusercontent.com/Spoke-Technologies/onsite-setup/mai
 ```
 
 The wizard asks for a device name, guides AWS sign-in, and asks for the deployment mode, Hub URL,
-agent client ID and private key. It installs Java, Node.js and AWS CLI, provisions
+agent client ID and private key. It installs Java, Node.js 24 LTS and AWS CLI, provisions
 Greengrass as a boot service, deploys the published onsite agent, and waits for
 AWS to report deployment success. Then check the heartbeat and run a sync in Hub.
+
+The wizard keeps an existing system Node.js installation at version 24.8 or newer.
+For ML-DSA-44 or ML-DSA-87 credentials, select onsite agent component 0.4.0 or newer.
+Older agent components can continue using Ed25519 credentials.
 
 SSO defaults are filled automatically, with session name `<device-name>-setup`.
 Press Enter to keep that session, approve browser sign-in and select your AWS account/role.
@@ -62,6 +66,30 @@ The local folder can stay `/srv/samba/fbi`; it is separate from the share name.
 Configure MAX to write
 `FBI.csv` and `FBI.sem`, then verify an export reaches Hub. Reconnect SSH to pick up
 the current user's new Linux group membership.
+
+### Rotate an existing onsite client's signing key
+
+From the existing Pi, run the installer in key-update mode as the setup user:
+
+```bash
+bash onsite-setup.sh --update-client-key
+```
+
+Use a copy of the installer that lists this option in `--help`. The command uses
+the saved IoT thing name and the `spoke-onsite-setup` AWS profile (or the selected
+`AWS_PROFILE`). It needs permission to describe the thing and to list, read, and
+revise its device-specific Greengrass deployment.
+
+Check the displayed device, Hub URL, and client ID. In **Hub → Access Keys**,
+rotate that client with a grace period, then paste the new private key at the hidden
+prompt. Match the displayed public key fingerprint to the new key in Hub before
+confirming. Rotation keeps the same client ID. The command carries forward the
+checkpoint encryption secret and requires agent component **0.4.0 or later** for
+that reason. Upgrade older components in Hub first. ML-DSA keys also require
+Node.js 24.8+ on the Pi.
+
+After Greengrass reports completion, check **Last used** for the new key in Hub
+before retiring the previous key. Usage appears after the agent makes a signed request.
 
 ### Add Samba to an already-deployed Pi
 
@@ -214,7 +242,7 @@ sudo tail -n 100 -f /greengrass/v2/logs/greengrass.log
 sudo tail -n 100 -f /greengrass/v2/logs/com.spokehub.OnsiteAgent.log
 ```
 
-Development check (Bash, Node.js, Python 3, jq and AWS CLI 2.37.4+): `bash test.sh`.
+Development check (Bash, Node.js 24.8+, Python 3, jq and AWS CLI 2.37.4+): `bash test.sh`.
 The SSO check uses a temporary config with no sign-in or AWS requests.
 Samba integration check in a disposable Linux container:
 

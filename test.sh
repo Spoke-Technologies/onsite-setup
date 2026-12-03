@@ -339,10 +339,29 @@ done
 )
 
 export THING_NAME=spoke-test THING_ARN=arn:aws:iot:ap-southeast-2:123456789012:thing/spoke-test
+for version in 22.23.5 24.0.0 24.7.9; do
+  if node_version_supported "$version"; then echo "Accepted Node $version" >&2; exit 1; fi
+done
+for version in 24.8.0 24.23.0 26.0.0; do node_version_supported "$version"; done
 export COMPONENT_VERSION=0.2.1 HUB_BASE_URL=https://hub.example.com/api ONSITE_AGENT_CLIENT_ID=agent_test ONSITE_AGENT_TRANSPORT=iot
 ONSITE_AGENT_PRIVATE_KEY=$(node -e 'process.stdout.write(require("node:crypto").generateKeyPairSync("ed25519").privateKey.export({format:"der",type:"pkcs8"}).toString("base64"))')
 export ONSITE_AGENT_PRIVATE_KEY
 validate_hub_credentials
+(
+  for algorithm in ml-dsa-44 ml-dsa-87 x25519; do
+    ONSITE_AGENT_PRIVATE_KEY=$(node -e 'process.stdout.write(require("node:crypto").generateKeyPairSync(process.argv[1]).privateKey.export({format:"der",type:"pkcs8"}).toString("base64"))' "$algorithm")
+    if COMPONENT_VERSION=0.3.0 validate_hub_credentials >/dev/null 2>&1; then
+      echo "Accepted $algorithm for an Ed25519-only agent" >&2; exit 1
+    fi
+    if [[ $algorithm == x25519 ]]; then
+      if COMPONENT_VERSION=0.4.0 validate_hub_credentials >/dev/null 2>&1; then
+        echo 'Accepted a key-agreement key for request signing' >&2; exit 1
+      fi
+    else
+      COMPONENT_VERSION=0.4.0 validate_hub_credentials
+    fi
+  done
+)
 deployment_json | jq -e '
   .targetArn == env.THING_ARN and
   (.components["com.spokehub.OnsiteAgent"] |
@@ -413,4 +432,5 @@ for status in FAILED REJECTED TIMED_OUT CANCELED; do
     echo 'Reported success for a failed deployment' >&2; exit 1
   fi
 done
+bash test-key-update.sh
 echo 'Installer checks passed.'
