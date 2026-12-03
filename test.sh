@@ -432,4 +432,5 @@ for status in FAILED REJECTED TIMED_OUT CANCELED; do
     echo 'Reported success for a failed deployment' >&2; exit 1
   fi
 done
+bash test-key-update.sh
 echo 'Installer checks passed.'

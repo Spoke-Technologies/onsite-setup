@@ -67,6 +67,30 @@ Configure MAX to write
 `FBI.csv` and `FBI.sem`, then verify an export reaches Hub. Reconnect SSH to pick up
 the current user's new Linux group membership.
 
+### Rotate an existing onsite client's signing key
+
+From the existing Pi, run the installer in key-update mode as the setup user:
+
+```bash
+bash onsite-setup.sh --update-client-key
+```
+
+Use a copy of the installer that lists this option in `--help`. The command uses
+the saved IoT thing name and the `spoke-onsite-setup` AWS profile (or the selected
+`AWS_PROFILE`). It needs permission to describe the thing and to list, read, and
+revise its device-specific Greengrass deployment.
+
+Check the displayed device, Hub URL, and client ID. In **Hub → Access Keys**,
+rotate that client with a grace period, then paste the new private key at the hidden
+prompt. Match the displayed public key fingerprint to the new key in Hub before
+confirming. Rotation keeps the same client ID. The command carries forward the
+checkpoint encryption secret and requires agent component **0.4.0 or later** for
+that reason. Upgrade older components in Hub first. ML-DSA keys also require
+Node.js 24.8+ on the Pi.
+
+After Greengrass reports completion, check **Last used** for the new key in Hub
+before retiring the previous key. Usage appears after the agent makes a signed request.
+
 ### Add Samba to an already-deployed Pi
 
 This only configures the local share, group access and route; it does not provision
