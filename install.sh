@@ -507,8 +507,13 @@ prepare_fbi_access() {
   sudo systemctl restart greengrass
 }
 
+node_version_supported() {
+  [[ $1 =~ ^([0-9]+)\.([0-9]+)\. ]] || return 1
+  (( BASH_REMATCH[1] > 24 || (BASH_REMATCH[1] == 24 && BASH_REMATCH[2] >= 8) ))
+}
+
 validate_hub_credentials() {
-  node <<'JS'
+  "${1:-node}" <<'JS'
 const { createPrivateKey } = require('node:crypto');
 try {
   const url = new URL(process.env.HUB_BASE_URL);
@@ -516,7 +521,14 @@ try {
       !url.pathname.endsWith('/api')) throw Error();
   if (!/^[A-Za-z0-9_-]+$/.test(process.env.ONSITE_AGENT_CLIENT_ID || '')) throw Error();
   const key = createPrivateKey({key: Buffer.from(process.env.ONSITE_AGENT_PRIVATE_KEY || '', 'base64'), format: 'der', type: 'pkcs8'});
-  if (key.asymmetricKeyType !== 'ed25519') throw Error();
+  if (!['ed25519', 'ml-dsa-44', 'ml-dsa-87'].includes(key.asymmetricKeyType)) throw Error();
+  if (key.asymmetricKeyType !== 'ed25519') {
+    const [major, minor] = process.env.COMPONENT_VERSION.split('.').map(Number);
+    if (major === 0 && minor < 4) {
+      console.error('ML-DSA keys require onsite agent component 0.4.0 or newer.');
+      process.exit(1);
+    }
+  }
 } catch {
   console.error('Use an HTTPS Hub URL ending in /api, a client ID and the single-line private key from Hub.');
   process.exit(1);
@@ -682,16 +694,17 @@ main() {
   ask THING_NAME 'Unique device name (for example spoke-venue-pi-01):'
   valid_name "$THING_NAME" || die 'Device name must be 1–128 letters, digits, underscores or hyphens.'
   write_env THING_NAME "$THING_NAME"
-  say 'This installs Java, Node.js 22 and AWS CLI, then provisions and deploys the onsite agent.'
+  say 'This installs Java, Node.js 24.8+ and AWS CLI, then provisions and deploys the onsite agent.'
   confirm 'Install prerequisites on this Pi?' || return 0
   sudo apt-get update
   sudo apt-get install -y ca-certificates default-jre-headless unzip curl jq python3
-  if [[ ! -x /usr/bin/node ]] || ! /usr/bin/node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 22 ? 0 : 1)'; then
-    curl -fSL https://deb.nodesource.com/setup_22.x -o "$work/node-setup.sh"
+  if [[ ! -x /usr/bin/node ]] || ! node_version_supported "$(/usr/bin/node -p 'process.versions.node')"; then
+    curl -fSL https://deb.nodesource.com/setup_24.x -o "$work/node-setup.sh"
     sudo bash "$work/node-setup.sh"
     sudo apt-get install -y nodejs
   fi
-  sudo -u nobody /usr/bin/node -e 'if (Number(process.versions.node.split(".")[0]) < 22) process.exit(1)'
+  node_version_supported "$(sudo -u nobody /usr/bin/node -p 'process.versions.node')" ||
+    die 'The system Node.js runtime must be version 24.8 or newer and executable by the agent.'
   export PATH="/usr/local/bin:$PATH"
   hash -r
   # Recover installs made by the original wizard under umask 077.
@@ -767,7 +780,7 @@ main() {
   ask ONSITE_AGENT_CLIENT_ID 'Client ID:'
   ask_secret ONSITE_AGENT_PRIVATE_KEY 'Private key (hidden):'
   export HUB_BASE_URL ONSITE_AGENT_CLIENT_ID ONSITE_AGENT_PRIVATE_KEY
-  validate_hub_credentials || die 'Invalid Hub credentials or URL.'
+  validate_hub_credentials /usr/bin/node || die 'Invalid Hub credentials or URL.'
   write_env HUB_BASE_URL "$HUB_BASE_URL"
   write_env ONSITE_AGENT_CLIENT_ID "$ONSITE_AGENT_CLIENT_ID"
   (umask 077; deployment_json >"$work/deployment.json")
