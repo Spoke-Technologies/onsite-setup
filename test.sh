@@ -4,6 +4,18 @@ cd "$(dirname "$0")"
 bash -n install.sh
 source ./install.sh
 
+# A blank line approves a prompt, but a closed input stream never does.
+(
+  [[ $(confirm_yes 'Continue?' <<< '') == *'[Y/n]'* ]]
+  for answer in '' y Y yes YES; do
+    confirm_yes 'Continue?' <<< "$answer" >/dev/null
+  done
+  for answer in n N no NO typo; do
+    if confirm_yes 'Continue?' <<< "$answer" >/dev/null; then exit 1; fi
+  done
+  if confirm_yes 'Continue?' </dev/null >/dev/null; then exit 1; fi
+)
+
 # Exercise the real command against a temporary hosts file, without sudo or DNS.
 (
   host_test_dir=$(mktemp -d)
@@ -162,6 +174,7 @@ sudo nmcli device reapply eth0" ]]
   if (main --eth-mac </dev/null) >/dev/null 2>&1; then
     echo 'Reported success for a missing Ethernet interface' >&2; exit 1
   fi
+  unset -f cat
   [[ $(main --help) == *--eth-mac* ]]
 )
 
@@ -169,7 +182,7 @@ sudo nmcli device reapply eth0" ]]
 (
   work=$(mktemp -d)
   trap 'rm -rf -- "$work"' EXIT
-  export work TEST_FAIL='' TEST_INSTALLED=0 TEST_CONFIRM=yes
+  export work TEST_FAIL='' TEST_INSTALLED=0 TEST_CONFIRM=''
   export TEST_INITIAL_JSON='{"BackendState":"NeedsLogin"}'
   export TEST_FINAL_JSON='{"BackendState":"Running","Self":{"Tags":["tag:restricted"]}}'
   command() {
@@ -200,7 +213,7 @@ sudo nmcli device reapply eth0" ]]
   export -f command curl sudo
   run_tailscale() {
     rm -f "$work/installed" "$work/up" "$work/calls" "$work/tailscale-install.sh"
-    bash -c 'source ./install.sh; confirm() { [[ "$TEST_CONFIRM" == yes ]]; }; setup_tailscale' >"$work/output" 2>&1
+    bash -c 'source ./install.sh; setup_tailscale' <<< "$TEST_CONFIRM" >"$work/output" 2>&1
   }
   run_tailscale
   grep -Fx 'systemctl enable --now tailscaled' "$work/calls" >/dev/null
@@ -323,6 +336,7 @@ done
   realpath() { printf '%s\n' "${@: -1}"; }
   prompt_fbi_samba <<< $'\n\ntest-password\ntest-password\n' >/dev/null
   [[ "$FBI_SHARE_NAME" == fbi ]]
+  [[ -z "$FBI_ROUTE_NETWORK" ]]
   [[ $(_existing FBI_SHARE_NAME) == fbi ]]
   prompt_fbi_samba <<< $'SPOKE-FBI\n\ntest-password\ntest-password\n' >"$config_dir/output"
   [[ "$FBI_SHARE_NAME" == SPOKE-FBI ]]
@@ -336,6 +350,28 @@ done
     fi
     [[ $(_existing FBI_SHARE_NAME) == SPOKE-FBI ]]
   done
+
+  nmcli() {
+    case "$*" in
+      '-f DEVICE,STATE,CONNECTION device status') ;;
+      "-g GENERAL.CON-UUID device show $expected_device") echo 12345678-1234-1234-1234-123456789abc ;;
+      *) return 1 ;;
+    esac
+  }
+  answers=$'\n\ntest-password\ntest-password\n10.128.26.0\n\n192.168.0.254\n'
+  expected_device=eth0
+  prompt_fbi_samba <<< "$answers" >"$config_dir/output"
+  grep -F 'Network interface [eth0]' "$config_dir/output" >/dev/null
+  [[ $(_existing FBI_ROUTE_DEVICE) == eth0 ]]
+  expected_device=wlan0
+  prompt_fbi_samba <<< "${answers}wlan0" >/dev/null
+  [[ $(_existing FBI_ROUTE_DEVICE) == wlan0 ]]
+  prompt_fbi_samba <<< "$answers" >"$config_dir/output"
+  grep -F 'Network interface [wlan0]' "$config_dir/output" >/dev/null
+  [[ $FBI_ROUTE_DEVICE == wlan0 ]]
+  prompt_fbi_samba <<< $'\n\ntest-password\ntest-password\nskip' >/dev/null
+  [[ -z "$FBI_ROUTE_NETWORK" && $(_existing FBI_ROUTE_DEVICE) == wlan0 ]]
+  if grep -F 'test-password' "$ENV_FILE" "$config_dir/output" >/dev/null; then exit 1; fi
 )
 
 export THING_NAME=spoke-test THING_ARN=arn:aws:iot:ap-southeast-2:123456789012:thing/spoke-test
@@ -375,6 +411,8 @@ deployment_json | jq -e '
   test_dir=$(mktemp -d)
   trap 'rm -rf -- "$test_dir"' EXIT
   ENV_FILE="$test_dir/answers"
+  configure_transport <<< '' >/dev/null
+  [[ $ONSITE_AGENT_TRANSPORT == iot ]]
   configure_transport <<< $'fbi\n\n\n\n' >/dev/null
   [[ "$FBI_GROUP" == fbi && "$MAX_FBI_WATCH_DIR" == /srv/samba/fbi ]]
   [[ "$MAX_FBI_LOCAL_DB_PATH" == /var/lib/spoke-onsite/max-fbi-agent.sqlite ]]
