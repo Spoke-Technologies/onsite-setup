@@ -4,6 +4,10 @@ Use a **new Raspberry Pi with Raspberry Pi OS Lite (64-bit)**. Connect it to the
 venue network and SSH in as a user with sudo access. Have your AWS sign-in and
 the venue’s Hub member source ready. [Check deployment requirements](REFERENCE.md#deployment-requirements).
 
+**Odyssey setup** — If the Pi can’t resolve the Odyssey API hostname, follow
+[Map a hostname](REFERENCE.md#map-a-hostname-to-a-local-ip-when-dns-is-unavailable)
+using the venue’s hostname and local IP address before running the installer.
+
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Spoke-Technologies/onsite-setup/main/install.sh -o onsite-setup.sh && bash onsite-setup.sh
 ```
