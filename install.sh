@@ -187,6 +187,30 @@ finish() {
 die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
 valid_name() { [[ "$1" =~ ^[A-Za-z0-9_-]{1,128}$ ]]; }
 
+# Only a completed line can approve a change. EOF (e.g. lost SSH) cancels.
+confirm_yes() {
+  local reply
+  printf '  %s? %s [Y/n]%s ' "$YELLOW" "$1" "$RESET"
+  read -r reply || return 1
+  [[ -z "$reply" || "$reply" =~ ^[Yy]([Ee][Ss])?$ ]]
+}
+
+# Show the value Enter will use, including any saved answer from an earlier run.
+ask_setting() {
+  local key="$1" label="$2" fallback="${3:-}" saved input
+  saved=$(_existing "$key" || true)
+  fallback=${saved:-$fallback}
+  printf '  %s%s%s' "$BOLD" "$label" "$RESET"
+  if [[ -n "$fallback" ]]; then printf ' [%s]' "$fallback"; fi
+  printf ': '
+  read -r input || die 'Input closed.'
+  printf -v "$key" '%s' "${input:-$fallback}"
+}
+
+save_setting() {
+  write_env "$1" "${!1}" >/dev/null
+}
+
 render_host_map() {
   python3 - "$@" <<'PY'
 import ipaddress, pathlib, re, sys
@@ -276,34 +300,28 @@ configure_transport() {
   if [[ "${1:-}" == fbi ]]; then
     ONSITE_AGENT_TRANSPORT=fbi
   else
-    ask ONSITE_AGENT_TRANSPORT 'Deployment mode: iot or fbi [iot]:'
+    ask_setting ONSITE_AGENT_TRANSPORT 'Deployment mode (iot or fbi)' iot
   fi
-  ONSITE_AGENT_TRANSPORT=${ONSITE_AGENT_TRANSPORT:-iot}
   case "$ONSITE_AGENT_TRANSPORT" in
     iot) ;;
     fbi)
-      ask MAX_FBI_WATCH_DIR 'FBI folder [/srv/samba/fbi]:'
-      MAX_FBI_WATCH_DIR=${MAX_FBI_WATCH_DIR:-/srv/samba/fbi}
-      ask FBI_GROUP 'FBI folder group [fbi]:'
-      FBI_GROUP=${FBI_GROUP:-fbi}
-      ask MAX_FBI_LOCAL_DB_PATH 'Local database [/var/lib/spoke-onsite/max-fbi-agent.sqlite]:'
-      MAX_FBI_LOCAL_DB_PATH=${MAX_FBI_LOCAL_DB_PATH:-/var/lib/spoke-onsite/max-fbi-agent.sqlite}
+      ask_setting MAX_FBI_WATCH_DIR 'FBI folder' /srv/samba/fbi
+      ask_setting FBI_GROUP 'FBI folder group' fbi
+      ask_setting MAX_FBI_LOCAL_DB_PATH 'Local database' /var/lib/spoke-onsite/max-fbi-agent.sqlite
       [[ "$FBI_GROUP" =~ ^[a-zA-Z_][a-zA-Z0-9_-]{0,31}$ ]] || die 'Invalid Linux group name.'
       for value in "$MAX_FBI_WATCH_DIR" "$MAX_FBI_LOCAL_DB_PATH"; do
         [[ "$value" == /* && "$value" != *$'\n'* && "$value" != *$'\r'* ]] || die 'Use absolute paths without line breaks.'
       done
       [[ "$MAX_FBI_LOCAL_DB_PATH" != */ ]] || die 'The database path must name a file.'
       export MAX_FBI_WATCH_DIR MAX_FBI_LOCAL_DB_PATH
-      write_env MAX_FBI_WATCH_DIR "$MAX_FBI_WATCH_DIR"
-      write_env FBI_GROUP "$FBI_GROUP"
-      write_env MAX_FBI_LOCAL_DB_PATH "$MAX_FBI_LOCAL_DB_PATH"
-      say "Will add ggc_user to $FBI_GROUP and create the group/folder if missing."
-      say 'Choose the Windows share name next. Configure MAX to write FBI.csv and FBI.sem here.'
+      save_setting MAX_FBI_WATCH_DIR
+      save_setting FBI_GROUP
+      save_setting MAX_FBI_LOCAL_DB_PATH
       ;;
     *) die 'Choose iot or fbi.' ;;
   esac
   export ONSITE_AGENT_TRANSPORT
-  write_env ONSITE_AGENT_TRANSPORT "$ONSITE_AGENT_TRANSPORT"
+  save_setting ONSITE_AGENT_TRANSPORT
 }
 
 route_cidr() {
@@ -358,16 +376,14 @@ setup_route() {
 }
 
 prompt_fbi_samba() {
-  ask FBI_SHARE_NAME 'Windows share name (for example SPOKE-FBI) [fbi]:'
-  FBI_SHARE_NAME=${FBI_SHARE_NAME:-fbi}
+  ask_setting FBI_SHARE_NAME 'Windows share name' fbi
   [[ "$FBI_SHARE_NAME" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$ ]] ||
     die 'Use 1–80 letters, digits, underscores or hyphens, starting with a letter or digit.'
   case "$FBI_SHARE_NAME" in
     [Gg][Ll][Oo][Bb][Aa][Ll]|[Hh][Oo][Mm][Ee][Ss]|[Pp][Rr][Ii][Nn][Tt][Ee][Rr][Ss]) die 'Choose a non-reserved Samba share name.' ;;
   esac
-  write_env FBI_SHARE_NAME "$FBI_SHARE_NAME"
-  ask FBI_SAMBA_USER 'Samba login username [FBI]:'
-  FBI_SAMBA_USER=${FBI_SAMBA_USER:-FBI}
+  save_setting FBI_SHARE_NAME
+  ask_setting FBI_SAMBA_USER 'Samba username' FBI
   [[ "$FBI_SAMBA_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]{0,31}$ ]] || die 'Invalid Samba username.'
   [[ "$FBI_SAMBA_USER" != ggc_user && "$FBI_SAMBA_USER" != "$(id -un)" ]] ||
     die 'Use a dedicated Samba account, separate from the agent and login user.'
@@ -388,22 +404,22 @@ prompt_fbi_samba() {
     /|/etc|/etc/*|/usr|/usr/*|/bin|/sbin|/lib|/lib/*|/proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/boot|/boot/*|/home|/root|/var|/srv|/mnt|/media|/tmp)
       die 'Choose a dedicated FBI share directory.' ;;
   esac
-  write_env FBI_SAMBA_USER "$FBI_SAMBA_USER"
-  write_env MAX_FBI_WATCH_DIR "$MAX_FBI_WATCH_DIR"
-  note 'For route add -p 10.128.26.0 mask 255.255.255.0 192.168.0.254, enter destination 10.128.26.0, mask 255.255.255.0 and gateway 192.168.0.254.'
-  ask FBI_ROUTE_NETWORK 'Destination network (the IP after route add -p; blank to skip):'
+  save_setting FBI_SAMBA_USER
+  save_setting MAX_FBI_WATCH_DIR
+  note 'Use the three addresses from route add -p NETWORK mask MASK GATEWAY, or type skip.'
+  ask_setting FBI_ROUTE_NETWORK 'Destination network' skip
+  if [[ "$FBI_ROUTE_NETWORK" == skip ]]; then FBI_ROUTE_NETWORK=''; fi
   if [[ -n "$FBI_ROUTE_NETWORK" ]]; then
     command -v nmcli >/dev/null || die 'NetworkManager (nmcli) is required to save the route.'
-    ask FBI_ROUTE_MASK 'Subnet mask or prefix length [255.255.255.0]:'
-    FBI_ROUTE_MASK=${FBI_ROUTE_MASK:-255.255.255.0}
-    ask FBI_ROUTE_GATEWAY 'Gateway IP (the last IP in the supplied route command):'
+    ask_setting FBI_ROUTE_MASK 'Subnet mask or prefix length' 255.255.255.0
+    ask_setting FBI_ROUTE_GATEWAY 'Gateway IP'
     FBI_ROUTE_CIDR=$(route_cidr) || return 1
     nmcli -f DEVICE,STATE,CONNECTION device status
-    ask FBI_ROUTE_DEVICE 'Network interface for this route (for example eth0):'
+    ask_setting FBI_ROUTE_DEVICE 'Network interface' eth0
     FBI_ROUTE_CONNECTION=$(route_connection "$FBI_ROUTE_DEVICE") || return 1
     local field
     for field in FBI_ROUTE_NETWORK FBI_ROUTE_MASK FBI_ROUTE_GATEWAY FBI_ROUTE_DEVICE; do
-      write_env "$field" "${!field}"
+      save_setting "$field"
     done
   fi
   say "Will share $MAX_FBI_WATCH_DIR as \\\\<Pi-IP>\\$FBI_SHARE_NAME, enable SMBv1 and add $(id -un), ggc_user and $FBI_SAMBA_USER to $FBI_GROUP."
@@ -411,7 +427,7 @@ prompt_fbi_samba() {
 
 render_samba_config() {
   if sed '/^# BEGIN SPOKE FBI$/,/^# END SPOKE FBI$/d' "$1" |
-    grep -Ei "^[[:space:]]*\[[[:space:]]*$FBI_SHARE_NAME[[:space:]]*\]" >/dev/null; then
+    grep -Ei "^[[:space:]]*\[[[:space:]]*${FBI_SHARE_NAME}[[:space:]]*\]" >/dev/null; then
     die "Share $FBI_SHARE_NAME already exists outside the managed FBI block; choose another name."
   fi
   # Replace only our block; retain existing shares and unrelated configuration.
@@ -664,7 +680,7 @@ update_client_key() (
   export HUB_BASE_URL ONSITE_AGENT_CLIENT_ID COMPONENT_VERSION ONSITE_AGENT_PRIVATE_KEY
   if ! validate_hub_credentials system_node --fingerprint; then
     node_version_supported "$(system_node -p 'process.versions.node' 2>/dev/null)" && die 'Invalid replacement credential.'
-    confirm 'ML-DSA requires Node.js 24.8+. Install Node.js 24 LTS and retry validation?' || return 0
+    confirm_yes 'ML-DSA requires Node.js 24.8+. Install Node.js 24 LTS and retry validation?' || return 0
     # Avoid passing the credential to package installation subprocesses.
     export -n ONSITE_AGENT_PRIVATE_KEY
     ensure_system_node
@@ -674,7 +690,7 @@ update_client_key() (
   key_update_json "$work/current.json" >"$work/next.json" 2>/dev/null ||
     die 'Cannot preserve the checkpoint secret from this deployment.'
   unset ONSITE_AGENT_PRIVATE_KEY
-  confirm "Apply the replacement key to $THING_NAME?" || return 0
+  confirm_yes "Apply the replacement key to $THING_NAME?" || return 0
   [[ $(latest_device_deployment) == "$prior" ]] || die 'The device deployment changed. Rerun to use its current configuration.'
   DEPLOYMENT_ID=$(aws greengrassv2 create-deployment --cli-input-json "file://$work/next.json" --query deploymentId --output text 2>/dev/null) ||
     die 'AWS did not confirm deployment creation. Check the device deployment status before retrying.'
@@ -708,7 +724,7 @@ setup_tailscale() {
   say 'This connects the Pi to your tailnet as tag:restricted and starts Tailscale on boot.'
   say 'Your tailnet must define tag:restricted and allow your account to assign it.'
   note 'Access is controlled by your tailnet policy; the tag name alone does not restrict traffic.'
-  confirm 'Set up Tailscale on this Pi?' || return 0
+  confirm_yes 'Set up Tailscale on this Pi?' || return 0
   sudo apt-get update
   sudo apt-get install -y ca-certificates curl jq
   if ! command -v tailscale >/dev/null; then
@@ -736,7 +752,20 @@ setup_tailscale() {
 }
 
 main() {
-  [[ "${1:-}" != --help ]] || { echo 'Usage: bash install.sh [--update-client-key | --fbi-share-only | --eth-mac | --tailscale-only | --host-map IP HOSTNAME | --route-add NETWORK MASK GATEWAY INTERFACE] — deploy a new Pi, add Samba/route, show the eth0 MAC, set up Tailscale with tag:restricted, map a hostname locally, or add a persistent route'; return; }
+  if [[ "${1:-}" == --help ]]; then
+    cat <<'HELP'
+Usage: bash install.sh [option]
+  (no option)                   Deploy the onsite agent on a new Pi
+  --fbi-share-only              Configure Samba and an optional route
+  --update-client-key           Rotate the deployed agent's signing key
+  --eth-mac                     Show the eth0 MAC address
+  --tailscale-only              Connect Tailscale with tag:restricted
+  --host-map IP HOSTNAME        Map a hostname on this Pi
+  --route-add NETWORK MASK GATEWAY INTERFACE
+                                Add a persistent IPv4 route
+HELP
+    return
+  fi
   if [[ "${1:-}" == --update-client-key ]]; then
     [[ $# -eq 1 ]] || die 'Run --update-client-key without arguments. Paste the private key at the hidden prompt.'
     update_client_key </dev/tty
@@ -791,7 +820,7 @@ main() {
     sudo apt-get install -y python3
     configure_transport fbi
     prompt_fbi_samba
-    confirm 'Apply Samba, folder permissions and the route?' || return 0
+    confirm_yes 'Apply Samba, folder permissions and the route?' || return 0
     setup_fbi_samba
     finish
     return
@@ -799,11 +828,11 @@ main() {
   TOTAL_STAGES=5
 
   stage 'Device name and prerequisites'
-  ask THING_NAME 'Unique device name (for example spoke-venue-pi-01):'
+  ask_setting THING_NAME 'Unique device name (e.g. spoke-venue-pi-01)'
   valid_name "$THING_NAME" || die 'Device name must be 1–128 letters, digits, underscores or hyphens.'
-  write_env THING_NAME "$THING_NAME"
+  save_setting THING_NAME
   say 'This installs Java, Node.js 24.8+ and AWS CLI, then provisions and deploys the onsite agent.'
-  confirm 'Install prerequisites on this Pi?' || return 0
+  confirm_yes 'Install prerequisites on this Pi?' || return 0
   sudo apt-get update
   sudo apt-get install -y ca-certificates default-jre-headless unzip curl jq python3
   ensure_system_node
@@ -829,13 +858,11 @@ main() {
   export AWS_REGION=ap-southeast-2 AWS_DEFAULT_REGION=ap-southeast-2 AWS_PAGER='' AWS_CLI_AUTO_PROMPT=off
   export AWS_PROFILE=spoke-onsite-setup
   unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
-  say 'Use an AWS role with IoT/Greengrass provisioning, IAM role setup and deployment permissions.'
-  say 'SSO start URL: https://spoke.awsapps.com/start — SSO region: ap-southeast-2.'
-  say 'Open the device-code URL on your laptop when prompted; choose the account that hosts the agent.'
+  say 'Open the AWS link on your laptop and approve the device code.'
   configure_sso_defaults
   if ! aws configure get sso_account_id --profile "$AWS_PROFILE" >/dev/null 2>&1 ||
      ! aws configure get sso_role_name --profile "$AWS_PROFILE" >/dev/null 2>&1; then
-    say "Session ${THING_NAME}-setup is prefilled. Press Enter to keep it, then select your account and role."
+    say "Press Enter for the SSO defaults. Select the agent account and provisioning role."
     aws configure sso --profile "$AWS_PROFILE" --use-device-code --no-browser
   else
     aws sso login --profile "$AWS_PROFILE" --use-device-code --no-browser
@@ -844,7 +871,7 @@ main() {
   account=$(aws sts get-caller-identity --query Account --output text)
   [[ "$account" =~ ^[0-9]{12}$ ]] || die 'Could not determine the AWS account.'
   say "AWS account: $account; region: $AWS_REGION; device: $THING_NAME"
-  confirm 'Use this AWS account and device name?' || return 0
+  confirm_yes 'Use this AWS account and device name?' || return 0
   # Check for collisions without mistaking access/network errors for absence.
   if aws iot describe-thing --thing-name "$THING_NAME" >"$work/thing.json" 2>"$work/thing-error"; then
     die 'That device name already exists in AWS. Choose a new name; no device was changed.'
@@ -857,41 +884,39 @@ main() {
   latest=$(aws greengrassv2 list-components --scope PRIVATE --output json | jq -r \
     '[.components[] | select(.componentName == "com.spokehub.OnsiteAgent")][0].latestVersion.componentVersion // empty')
   [[ -n "$latest" ]] || die 'No onsite-agent release is published in this account/region. Publish it from spoke-hub first.'
-  ask COMPONENT_VERSION "Agent version (Enter for latest published: $latest):"
-  COMPONENT_VERSION=${COMPONENT_VERSION:-$latest}
+  ask_setting COMPONENT_VERSION 'Agent version (latest)' "$latest"
   [[ "$COMPONENT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'Expected a version such as 0.2.1.'
   export COMPONENT_VERSION
   aws greengrassv2 describe-component \
     --arn "arn:aws:greengrass:$AWS_REGION:$account:components:com.spokehub.OnsiteAgent:versions:$COMPONENT_VERSION" >/dev/null
 
-  stage 'Hub credentials'
+  stage 'Deployment mode and Hub credentials'
   configure_transport
   if [[ "$ONSITE_AGENT_TRANSPORT" == fbi ]]; then
     prompt_fbi_samba
   fi
-  ask HUB_BASE_URL 'Hub API URL [https://www.spokehub.com.au/api]:'
-  HUB_BASE_URL=${HUB_BASE_URL:-https://www.spokehub.com.au/api}
+  ask_setting HUB_BASE_URL 'Hub API URL' https://www.spokehub.com.au/api
   HUB_BASE_URL=${HUB_BASE_URL%/}
   [[ "$HUB_BASE_URL" == https://* ]] || die 'Use an HTTPS Hub URL.'
   open_url "${HUB_BASE_URL%/api}"
-  step 'In your organization settings, configure the member source and click Bootstrap Agent.'
   if [[ "$ONSITE_AGENT_TRANSPORT" == fbi ]]; then
-    step 'Use the MAX Gaming member source with FBI live transport.'
+    step 'In Hub, select the MAX Gaming member source with FBI live transport.'
+  else
+    step 'In Hub, select the member source in your organization settings.'
   fi
-  step 'Copy its client ID and single-line private key. Keep upstream credentials configured in Hub.'
-  ask ONSITE_AGENT_CLIENT_ID 'Client ID:'
+  step 'Click Bootstrap Agent and paste the client ID and single-line private key below.'
+  ask_setting ONSITE_AGENT_CLIENT_ID 'Client ID'
   ask_secret ONSITE_AGENT_PRIVATE_KEY 'Private key (hidden):'
   export HUB_BASE_URL ONSITE_AGENT_CLIENT_ID ONSITE_AGENT_PRIVATE_KEY
   validate_hub_credentials /usr/bin/node || die 'Invalid Hub credentials or URL.'
-  write_env HUB_BASE_URL "$HUB_BASE_URL"
-  write_env ONSITE_AGENT_CLIENT_ID "$ONSITE_AGENT_CLIENT_ID"
+  save_setting HUB_BASE_URL
+  save_setting ONSITE_AGENT_CLIENT_ID
   (umask 077; deployment_json >"$work/deployment.json")
   unset ONSITE_AGENT_PRIVATE_KEY
 
   stage 'Provision and deploy'
   say "Create $THING_NAME in AWS account $account and deploy agent $COMPONENT_VERSION ($ONSITE_AGENT_TRANSPORT)."
-  say 'The existing GreengrassV2TokenExchangeRole needs access to the agent artifact bucket (configured by spoke-hub).'
-  confirm 'Provision this device and deploy the agent?' || return 0
+  confirm_yes 'Provision this device and deploy the agent?' || return 0
   curl -fSL https://d2s8p88vqu9w66.cloudfront.net/releases/greengrass-nucleus-latest.zip -o "$work/greengrass.zip"
   unzip -q "$work/greengrass.zip" -d "$work/installer"
   # Only the installer subprocess receives temporary AWS credentials.

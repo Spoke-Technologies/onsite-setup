@@ -19,7 +19,6 @@ jq -n --arg thing "$thing" '{
 
 _existing() { [[ $1 == THING_NAME ]] && printf 'pi-test'; }
 ask_secret() { printf -v "$1" '%s' "$new_key"; }
-confirm() { [[ ${cancel:-no} == no ]]; }
 system_node() { node "$@"; }
 aws() {
   case "$1 $2" in
@@ -44,7 +43,7 @@ aws() {
 for existing_secret in '' stable; do
   jq --arg secret "$existing_secret" '.components["com.spokehub.OnsiteAgent"].configurationUpdate.merge |=
     (fromjson | .OnsiteAgentCheckpointSecret=$secret | tojson)' "$fixture/base" >"$fixture/current"
-  update_client_key >"$fixture/output" 2>&1
+  update_client_key <<< '' >"$fixture/output" 2>&1
   EXPECTED_KEY="$new_key" jq -e --arg secret "${existing_secret:-old-key}" --slurpfile current "$fixture/current" '
     . as $next | $current[0] as $old |
     $next == ($old | del(.deploymentId,.isLatestForTarget,.revisionId)
@@ -54,7 +53,7 @@ for existing_secret in '' stable; do
   rm "$fixture/created" "$fixture/listed"
 done
 cp "$fixture/base" "$fixture/current"
-cancel=yes update_client_key >/dev/null
+update_client_key <<< n >/dev/null
 [[ ! -f "$fixture/created" ]]
 for failure in changed pending missing-secret old-version bad-key; do
   rm -f "$fixture/listed"
@@ -68,7 +67,7 @@ for failure in changed pending missing-secret old-version bad-key; do
       old-version) jq '.components["com.spokehub.OnsiteAgent"].componentVersion="0.3.0"' "$fixture/base" >"$fixture/current" ;;
       bad-key) new_key=invalid ;;
     esac
-    update_client_key
+    update_client_key <<< ''
   ) >"$fixture/output" 2>&1; then echo "Unexpected success: $failure" >&2; exit 1; fi
   [[ ! -e "$fixture/created" ]]
 done
